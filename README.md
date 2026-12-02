@@ -127,6 +127,142 @@ How to read it:
 
 The end-to-end acceptance scenario from the task brief (three peers P/R/Q, slot priority by deadline, pre-queued stale reply, wrong-source and bad packets, per-peer calibration contradiction, exact SQLite intervals and one insert per event) is in `test_multi_peer.py` and runs with the same unittest command above.
 
+## Rolling replacement of the intake worker
+
+`rolling_intake.py` provides `RollingIntake(path, peers, *, bind_host, lifetime, max_age, probe_timeout)`, a runtime entry for swapping the `MultiPeerIntake` worker during an upgrade: the object starts an independent operating-system process that owns the real `MultiPeerIntake` logic, its SQLite connection and its UDP sockets; the control process only serializes calls and orchestrates the swap. It uses Linux Python 3.9+ and the standard library with real IPv4 UDP.
+
+* `active_pid` is the PID of the process currently serving the instance. The control object proxies `submit`, `status`, `advance` and `records` with the identical signatures, validation and results as `MultiPeerIntake`; calls are serial and may pause between any two, while peers may send datagrams at any phase.
+* `prepare_replacement()` starts one candidate process and returns its PID once its own intake is ready to receive the handover state. At most one candidate exists per `RollingIntake`; preparing again while a candidate is owned raises `RuntimeError`. If the candidate fails to start or become ready it raises `OSError`; the active worker keeps serving and preparation can be retried.
+* `promote(pid, *, permit=None)` accepts only the PID returned by the latest `prepare_replacement()` — any other PID (including `active_pid`) raises `ValueError`. After the candidate is ready and before takeover, the control process calls the optional `permit(pid)` exactly once; the hook may inspect or terminate the candidate (the deployment system's final authorization) but must not call this object's methods. Omitting the hook means authorization. If the hook returns false, raises, or the candidate was killed inside the hook even though it returned `True`, or the pre-takeover handover communication fails, `promote` returns `False`: the old active process and its original UDP endpoints keep working, the failed candidate is reaped, and a new candidate can be prepared. On success it returns `True`, `active_pid` becomes the candidate PID, and the previous worker has exited and been reaped before the call returns.
+* `close()` is idempotent: it shuts down and reaps the active worker and any pending candidate and closes the control pipes. Committed SQLite rows stay in the database file.
+
+The handover continues one logical `MultiPeerIntake` instance at the switch boundary: the last advance tick; each peer's still-valid calibration samples; every pending and terminal identity with its original inputs and status; each in-flight probe's original send tick and receive path (its bound return socket); and the cumulative 64-identity and 64-probe quotas. Runtime configuration, identity rules, result semantics and the database format are unchanged because the candidate runs the unmodified `MultiPeerIntake`. At promotion the active worker snapshots that state and relays the live probe socket descriptors to the candidate over the multiprocessing pipe with `SCM_RIGHTS`; the candidate references the same bound endpoints and receive queues (the same socket held by several processes counts as one under the at-most-two-sockets budget), so an already-sent probe keeps its original return address and a reply already queued at that endpoint — including one sent from inside the `permit` hook — is drained by the active process after the switch. `promote` itself never advances the tick; deadline priority, peer/source validation, the four-point timestamp checks and the at-most-one-insert-per-identity semantics are all preserved. The same database remains compatible with `CohortReader` and `IncidentArchive`.
+
+### Minimal runnable example: candidate killed, keep serving, retry takeover
+
+`rolling_example.py` is the complete script below (`python3 -B rolling_example.py`). It uses one real loopback UDP peer and a temporary database with `probe_timeout=6, max_age=25, lifetime=60`. The first candidate is killed inside the authorization hook (as a deployment system might terminate it at the last moment); `promote` reports `False` and the original worker finishes the original probe's reply on its original endpoint. A second candidate is then authorized and takes over, carrying the calibration and SQLite history into the new process:
+
+```python
+import os, signal, socket, sqlite3, time
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from clock_gate import make_probe_reply
+from rolling_intake import RollingIntake
+
+
+def wait_gone(pid, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+peer_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+peer_sock.bind(('127.0.0.1', 0))
+peer_addr = peer_sock.getsockname()
+peer_sock.settimeout(2)
+
+with TemporaryDirectory() as tmp:
+    db_path = Path(tmp) / 'rolling.db'
+    ri = RollingIntake(
+        db_path, {'P': peer_addr},
+        bind_host='127.0.0.1',
+        lifetime=60, max_age=25, probe_timeout=6,
+    )
+    old_pid = ri.active_pid
+    print('active worker pid =', old_pid)
+
+    # Tick 100: the original probe is sent from an ephemeral return endpoint
+    # owned by the active worker.
+    print('submit P/read ->',
+          ri.submit('P', 'read', 300, b'reading-payload', 10 ** 12, now=100))
+    ri.advance(100)
+    request, source = peer_sock.recvfrom(65535)
+    print('peer received the original probe; return port =', source[1])
+
+    # First replacement: the candidate is killed at final authorization.
+    candidate = ri.prepare_replacement()
+    print('prepared candidate pid =', candidate,
+          '| active still =', ri.active_pid)
+
+    def killed_at_authorization(pid):
+        os.kill(pid, signal.SIGKILL)
+        time.sleep(0.1)
+        return True  # the hook reports allowed, but the candidate is dead
+
+    switched = ri.promote(candidate, permit=killed_at_authorization)
+    print('promote killed candidate ->', switched,
+          '| active_pid unchanged =', ri.active_pid == old_pid,
+          '| candidate reaped =', wait_gone(candidate))
+
+    # Rollback: the OLD worker still owns the original endpoint, so answer
+    # the first probe at its recorded source and advance to tick 104.
+    peer_sock.sendto(make_probe_reply(request, 304, 306), source)
+    ri.advance(104)  # Sample(100, 304, 306, 104) -> offset [202, 204]
+    print('after rollback advance(104): P/read =', ri.status('P', 'read'),
+          '| interval [96, 98]')
+    print('records =', ri.records())
+
+    # Retry with a fresh candidate; no permit callback means authorized.
+    second = ri.prepare_replacement()
+    print('prepared retry candidate pid =', second)
+    switched = ri.promote(second)
+    print('retry promote ->', switched,
+          '| active_pid changed =', ri.active_pid == second,
+          '| old worker reaped =', wait_gone(old_pid))
+
+    # The transferred calibration admits P/after immediately in the new
+    # process: remote 308 with offset [202, 204] maps to [104, 106] at 108.
+    print('new process submit P/after ->',
+          ri.submit('P', 'after', 308, b'after-switch', 10 ** 12, now=108))
+    ri.advance(108)
+    print('final records =', ri.records())
+
+    ri.close()
+    print('close idempotent; active (new) worker reaped =', wait_gone(second))
+    with sqlite3.connect(db_path) as db:
+        print('independent sqlite rows =', db.execute(
+            'SELECT peer, event_id, payload, earliest, latest '
+            'FROM accepted ORDER BY rowid').fetchall())
+
+peer_sock.close()
+```
+
+Typical output (PIDs and the ephemeral return port differ per run):
+
+```text
+active worker pid = 729
+submit P/read -> pending
+peer received the original probe; return port = 36129
+prepared candidate pid = 730 | active still = 729
+promote killed candidate -> False | active_pid unchanged = True | candidate reaped = True
+after rollback advance(104): P/read = accepted | interval [96, 98]
+records = (('P', 'read', b'reading-payload', 96, 98),)
+prepared retry candidate pid = 731
+retry promote -> True | active_pid changed = True | old worker reaped = True
+new process submit P/after -> accepted
+final records = (('P', 'read', b'reading-payload', 96, 98), ('P', 'after', b'after-switch', 104, 106))
+close idempotent; active (new) worker reaped = True
+independent sqlite rows = [('P', 'read', b'reading-payload', 96, 98), ('P', 'after', b'after-switch', 104, 106)]
+```
+
+How to read it:
+
+1. **Failure is a normal return, not a broken instance.** The killed candidate is reaped inside `promote`; `False` means "stay on the old generation". The control object is still fully usable and `prepare_replacement()` starts a fresh candidate.
+2. **The return endpoint does not move on rollback.** The original probe's socket belongs to the active worker and keeps receiving at its ephemeral port; the peer's reply to the recorded source is consumed by the next `advance`, with the original four-point constraints and interval math unchanged.
+3. **Takeover transfers the whole running instance.** On success the candidate receives the boundary state and the live socket descriptors; the old worker exits only after the candidate confirmed the handover, and `active_pid` switches atomically from the caller's perspective. Calibrations, identities, counters and committed rows continue; the new process proves it by admitting `P/after` at once with the transferred calibration and by reading the same SQLite file.
+
+The full acceptance scenario from the rolling task brief is in `test_rolling.py`: the four-peer tick-100/104 setup, the first candidate killed in `permit` while `S`'s original-endpoint replies (900, 901) complete `S/rollback` `[95,99]` and `S/after_failure` `[97,101]` with no extra S probe and R taking the freed slot; the second candidate carrying `Q`'s (500, 501) reply across the switch and delivering `Q/queued`/`Q/joined`/`Q/before_switch` as `[99,102]`/`[102,105]`/`[103,106]` in order; `P/after_switch` admitted immediately as `[104,106]`; R's (702, 703) reply hitting the exact timeout boundary and being discarded, then the fresh probe answered (705, 706) yielding the single `R/late` row `[102,102]`; the nine exact rows read by an independent connection after close; and a separate instance emitting 63 probes before the switch with only the 64th allowed afterwards (cumulative quota shared). Run it with:
+
+```sh
+python3 -B -m unittest test_rolling -v
+```
+
 ## Shared-tick cohorts for downstream delivery
 
 The intake proves each event's own freshness. A downstream round needs a
