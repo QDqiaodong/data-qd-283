@@ -234,3 +234,195 @@ The acceptance tests for this interface are in `test_cohort.py`: the opening
 `P/e0=[92,97]` / `Q/e0=[98,103]` retry, smallest shared tick, `event_id` string
 order, short acks, purge during a paused delivery, two independent readers, and
 the sixteen-full-payload heap budget.
+
+## Independent incident archive on three media
+
+After an equipment accident the duty side needs evidence that can be recovered
+**without the original SQLite database**, from a separately saved receipt,
+while any one of three independent media may be offline or return bad blocks.
+`incident_archive.py` adds this sealing and targeted forensic query layer on
+top of the existing `accepted` table; `MultiPeerIntake` and `CohortReader`
+contracts are unchanged.
+
+* `seal_incident(path, peers, start, end, media) -> (catalog, receipt)` opens
+  `path` (a `MultiPeerIntake` SQLite library) in one explicit read
+  transaction, so every selected row comes from one committed snapshot even if
+  another connection commits while the first media writes are in flight.
+  `peers` is 1–16 distinct names following the repository's 1–64 character name
+  rule; ticks use the same `[0, 10**12]` rule and `start <= end`. It seals, in
+  that one view, every row of the listed peers whose closed interval
+  `[earliest, latest]` intersects the closed seal range (`earliest <= end AND
+  latest >= start`, endpoint contact included). Full `(peer, event_id)`, the
+  original endpoints and the untruncated payload are preserved; endpoints are
+  never clipped to the seal range. At most 512 rows and 64 KiB per payload;
+  empty payloads, peers with no hits and an entirely empty range are all legal.
+  Invalid arguments or the row cap raise `ValueError` **before** media writes.
+* `catalog` is a self-describing UTF-8 JSON `bytes` document of at most
+  2 MiB: the seal range and peer/media names, every source row's identity,
+  original endpoints, length and stream offset, and the SHA-256 of every
+  8192-byte logical block. `receipt` is the lowercase SHA-256 hex digest of the
+  whole catalog; the duty side saves the catalog and the receipt independently
+  and trusts the receipt. Catalog and receipt are returned only after every
+  media `put` has completed; a media write failure propagates `OSError` and
+  that media set can be discarded and redone with a fresh set.
+* `media` maps exactly three distinct media names (same name rule) to objects
+  with `put(key, data)` and `get(key) -> bytes`; keys are non-empty strings,
+  objects are non-empty `bytes` of at most 8192 bytes, and every object in one
+  archive uses a fresh key. Missing/offline objects make `get` raise `OSError`
+  or `KeyError`; a bad-block medium may return arbitrary bytes up to 8192.
+  `DirectoryMedia(directory)` is a small file-backed reference implementation
+  (one file per object, keys base64-quoted) that can be reopened in another
+  process; callers may supply any compliant media objects.
+
+### Layout, capacity and query cost
+
+The selected original payloads are concatenated in Python string order of
+`(peer, event_id)` and cut from byte zero into 8192-byte logical blocks (the
+last may be short); let the block count be `M` (`M = 0` for an empty body).
+Each block is written as two raw hash-verified replicas on a balanced cycle of
+media pairs `(M1,M2)`, `(M1,M3)`, `(M2,M3)` by `block_index mod 3`. The two
+copies of a block always live on different media and the copy counts balance
+to at most `ceil(2M/3)` objects per medium, hence each medium writes at most
+`ceil(2M/3) * 8192` bytes and the three media write `2 * N <= 2 * M * 8192`
+bytes in total (`N` is the concatenated body length). The same bounds hold for
+`M = 0` (no objects) and `M = 1` (two copies on the first pair). Any one
+medium being down or corrupt leaves at least one SHA-256-verified replica of
+every block.
+
+`IncidentArchive(catalog, receipt, media)` first checks the receipt against
+`hashlib.sha256(catalog)` and strictly parses the catalog; a digest mismatch or
+invalid catalog raises `ValueError` and **no medium is read**. It never reads
+media in the constructor and never opens the source database.
+
+`archive.query(peer, start, end) -> (status, rows)` validates that `peer` is
+one of the sealed peers and that `[start, end]` is fully inside the sealed
+range; otherwise it raises `ValueError` without touching media. It then
+requests all of that peer's rows intersecting the query's closed interval
+(including exact endpoint contact). If the trusted catalog proves there are no
+matches it returns `('ok', ())` with no media read; matches consisting only of
+zero-byte payloads likewise return without media reads. Otherwise it fetches
+only the `K` distinct logical blocks touched by the matching non-empty
+payloads, sharing blocks within the query, trying the second replica only when
+the first is missing or fails length/hash verification. Every block needs at
+most two `get` calls, so the bytes returned by media in one query are at most
+`2 * K * 8192` (the acceptance bound is `3 * K * 8192`, counting bad bytes and
+retries). When every requested row can be verified it returns
+`('ok', ((peer, event_id, payload, earliest, latest), ...))` ordered by Python
+`event_id` string order. If any declared match cannot be verified it returns
+`('unavailable', ())` — never a suspected partial result. Queries are
+stateless: after a failed query, restoring the media and calling `query` again
+on the **same** reader succeeds.
+
+### Minimal runnable example
+
+`incident_archive_example.py` is the complete runnable script
+(`python3 -B incident_archive_example.py`); the compact core is:
+
+```python
+import sqlite3
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from clock_gate import Calibration, MultiPeerIntake, Sample
+from incident_archive import DirectoryMedia, IncidentArchive, seal_incident
+
+
+class ToggleMedia:
+    """A file-backed medium whose get can be switched offline."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.offline = False
+
+    def put(self, key, data):
+        return self.inner.put(key, data)
+
+    def get(self, key):
+        if self.offline:
+            raise OSError('medium offline')
+        return self.inner.get(key)
+
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    db = root / 'incident.db'
+    wal = sqlite3.connect(db)
+    wal.execute('PRAGMA journal_mode=WAL')
+    wal.close()
+
+    intake = MultiPeerIntake(
+        db, {'P': ('127.0.0.1', 33001)}, bind_host='127.0.0.1',
+        lifetime=10 ** 9, max_age=20, probe_timeout=1000)
+    calibration = Calibration(10 ** 9)
+    calibration.observe(Sample(0, 0, 0, 0))  # remote t -> exact local [t, t]
+    intake._calibrations['P'] = calibration
+    intake.submit('P', 'cross', 100, b'x' * 9000, 10 ** 12, 100)
+    intake.submit('P', 'zero', 100, b'', 10 ** 12, 100)
+    intake.close()
+
+    dirs = [root / f'media-{i}' for i in range(3)]
+    media = {name: DirectoryMedia(directory)
+             for name, directory in zip(('M1', 'M2', 'M3'), dirs)}
+
+    catalog, receipt = seal_incident(db, ['P'], 95, 110, media)
+
+    # Save the catalog and the independently trusted receipt separately.
+    (root / 'catalog.bin').write_bytes(catalog)
+    (root / 'receipt.txt').write_text(receipt)
+
+    # Remove the source SQLite library and rebuild the reader from the
+    # saved catalog/receipt plus the three media directories.
+    db.unlink()
+    saved_catalog = (root / 'catalog.bin').read_bytes()
+    saved_receipt = (root / 'receipt.txt').read_text()
+    live_media = {name: ToggleMedia(DirectoryMedia(directory))
+                  for name, directory in zip(('M1', 'M2', 'M3'), dirs)}
+    archive = IncidentArchive(saved_catalog, saved_receipt, live_media)
+
+    status, rows = archive.query('P', 100, 100)
+    print(status, [(event_id, len(payload))
+                   for _peer, event_id, payload, _lo, _hi in rows])
+
+    # All media unavailable: a matching query is explicitly unavailable...
+    for medium in live_media.values():
+        medium.offline = True
+    print(archive.query('P', 100, 100))
+
+    # ...and the same reader retries successfully after recovery.
+    for medium in live_media.values():
+        medium.offline = False
+    status, rows = archive.query('P', 100, 100)
+    print(status, [(event_id, len(payload))
+                   for _peer, event_id, payload, _lo, _hi in rows])
+```
+
+Output (the receipt and the random archive key differ per seal; the row
+sizes are deterministic):
+
+```text
+ok [('cross', 9000), ('zero', 0)]
+('unavailable', ())
+ok [('cross', 9000), ('zero', 0)]
+```
+
+Handling `unavailable`: treat it as "evidence is not currently provable", not as
+"no evidence". Keep the same catalog/receipt/reader, restore the affected
+media (or replace a suspect medium set from its redundant copies) and retry
+`query`; a later `ok` carries the complete verified rows, while an `ok` with
+`()` from a trusted catalog means the range genuinely has no matching row and
+required no media read. A `ValueError` from construction means the catalog or
+its receipt is wrong/tampered and must not be acted on; a `ValueError` from
+`query` means the peer/range is outside the sealed scope.
+
+The caller acceptance suite is `test_incident_archive.py`: the WAL snapshot
+race with a mid-write commit, source-DB removal and independent rebuild,
+exact identities/endpoints/bytes (cross-boundary payload, `latest == 100`
+contact and a zero-byte row, non-matching large neighbours, archive-end short
+payload), all six per-medium down/bad-block repeats with per-query byte caps,
+write-volume accounting against the `ceil(2M/3)` / `2M` bounds, all-media-down
+empty-match versus `unavailable` and same-reader recovery, catalog tamper and
+out-of-scope rejection with zero media reads, mid-write `OSError` and redo on
+a fresh media set, the `M = 0`/`M = 1` limits, input/cap validation, and the
+512 full-payload streaming seal measured under `tracemalloc` at about 1.8 MiB
+new peak (limit 4 MiB) with the exact capacity totals. Run it with the same
+unittest command above.
