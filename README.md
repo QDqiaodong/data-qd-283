@@ -11,7 +11,7 @@ Python 3.9+ with POSIX socket pairs and the standard library. No packages to ins
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip check
-.venv/bin/python -B -m unittest -v
+.venv/bin/python -B -m unittest discover -v
 .venv/bin/python -B demo.py
 ```
 
@@ -562,3 +562,269 @@ a fresh media set, the `M = 0`/`M = 1` limits, input/cap validation, and the
 512 full-payload streaming seal measured under `tracemalloc` at about 1.8 MiB
 new peak (limit 4 MiB) with the exact capacity totals. Run it with the same
 unittest command above.
+
+## Resumable SQLite mirror for inspection
+
+`replica_refresh.py` replaces the inspection patrol's direct reads of the live
+`MultiPeerIntake` database with an independent SQLite mirror. The mirror stays
+usable between refreshes from its last activated copy; during a refresh the
+target keeps serving the previous complete version and only switches when the
+ordered final page is committed. The source and target are separate databases
+and the target never opens the source path, so moving the source directory
+away cannot block a target that has already received its pages. Python 3.9+
+and the standard library only.
+
+* `ReplicaSource(path, refresh_id)` drives one refresh of an existing WAL-mode
+  `MultiPeerIntake` library (its `accepted` table). `refresh_id` is a 1–64
+  character caller-chosen id; every new refresh uses a new id, while
+  reconstructing the source (or target) with the same id continues the durable
+  refresh instead of starting over. Each database serves one refresh at a
+  time; a different id opened while the previous refresh is unfinished raises
+  `RuntimeError`. `close()` is idempotent and only releases connections — it
+  never cancels the refresh. Between calls the source intake may keep
+  ingesting, `purge_before` deleting, and its instance closing and reopening.
+* `source.pull(limit)` takes a non-bool integer `limit` in `[1, 16]` and
+  returns a page `(refresh_id, page_no, changes, fence)` with `page_no`
+  contiguous from 1. Ordinary pages have `fence=None` and a non-empty tuple of
+  at most `limit` changes, each `('put', peer, event_id, payload, earliest,
+  latest)` or `('delete', peer, event_id)`; the final page has empty `changes`
+  and the `fence` returned by `freeze()`. The first pull with committed rows
+  starts actual delivery at the Python `(peer, event_id)`-minimum row —
+  prefetch is material and its pages need not share one commit view. Rows that
+  existed and stayed unchanged since the refresh start are delivered once in
+  prefetch and are not resent in correction pages. When the prefetch scan is
+  exhausted `pull` returns `None`; calling `freeze()` before that raises
+  `RuntimeError`.
+* `source.freeze()` fixes the complete committed `accepted` view at the call
+  instant into the source-side auxiliary state (a small sidecar SQLite file
+  inside the source directory) and returns a stable non-empty `fence` of at
+  most 64 characters. Retrying `freeze()`, even after source changes or an
+  object rebuild, returns the same fence. Post-freeze purges and inserts never
+  alter this delivery. Subsequent `pull` calls emit the necessary correction
+  pages — puts for frozen rows never prefetched or delivered with different
+  bytes/intervals (including keys landing before the scanned cursor), deletes
+  for prefetched keys absent from the freeze — followed by the final page.
+* The source allows exactly one unacknowledged page. `source.ack(page_no)`
+  advances only for the pending page; re-acknowledging the most recently
+  confirmed page — or any other unexpected page number — is a no-op that never
+  advances the window. Re-pulling the pending page with the original `limit`
+  — also across closing and rebuilding the object — returns the exact same
+  page; a different `limit` raises `ValueError`. After the final page is
+  acknowledged `pull` returns `None` and a new refresh id may start.
+* `ReplicaTarget(path, refresh_id)` persists every received page together
+  with its progress in its own database. `target.receive(page)` validates the
+  refresh id, strict page shape and contiguous sequence and returns the
+  actual `page_no`. A re-delivery of the most recent received identical page
+  (including after reopening the target) returns the same page number without
+  reapplying; the same page number with different content, a gap/skip, a
+  stale page, a wrong refresh id, or a new page after completion all raise
+  `ValueError` without changing progress or the readable copy. Changes apply
+  in page order to a per-refresh staging build that starts from the logical
+  empty set — the activated old version is never part of the build; a delete
+  on a missing key is a no-op.
+* Receiving the ordered final page applies its (empty) changes and switches
+  the activated row set and current pointer to the complete staging copy in
+  **one** transaction. A lost final receipt is recovered by replaying the same
+  final page: the target answers with the same page number and neither rolls
+  back nor switches twice.
+* `read_replica(path)` is an independent third-connection entry point returning
+  `None` when no copy has been activated, or `(refresh_id, fence, rows)` where
+  `rows` is the original `records()` row tuples
+  `(peer, event_id, payload, earliest, latest)` sorted by Python
+  `(peer, event_id)`. Its short read transaction sees either the old complete
+  version or the new one, never a mix, including across object rebuilds.
+* Source reads of `accepted` use call-local connections and never hold a read
+  view across an API call, so an independent
+  `PRAGMA wal_checkpoint(TRUNCATE)` is never blocked. With at most 512 source
+  rows, 64 KiB payloads and the stated change budget, the auxiliary state stays
+  small: in the paused no-change prefetch measurement (24 full rows,
+  `limit=1`, page out but unacknowledged, checkpoint taken at the pause) the
+  source directory grows by about 100 KiB, inside the
+  `256 KiB + latest page raw payload bytes` bound.
+
+### Minimal runnable example
+
+`replica_example.py` is the complete script (`python3 -B replica_example.py`);
+the compact core below is also runnable as a standalone file with the project
+on `sys.path`. It shows the lost-ack recovery, the exact moment to freeze, and
+the moment the new copy becomes visible:
+
+```python
+import sqlite3
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from clock_gate import Calibration, MultiPeerIntake, Sample, purge_before
+from replica_refresh import ReplicaSource, ReplicaTarget, read_replica
+
+
+def calibrated_intake(path):
+    intake = MultiPeerIntake(
+        path, {'P': ('127.0.0.1', 33077)}, bind_host='127.0.0.1',
+        lifetime=10 ** 9, max_age=20, probe_timeout=1000)
+    cal = Calibration(10 ** 9)
+    cal.observe(Sample(0, 0, 0, 0))  # remote tick t -> exact local [t, t]
+    intake._calibrations['P'] = cal
+    return intake
+
+
+def deliver(src, dst, limit):
+    frozen = False
+    while True:
+        page = src.pull(limit)
+        if page is None:
+            if not frozen:
+                src.freeze()
+                frozen = True
+                continue
+            return
+        dst.receive(page)
+        src.ack(page[1])
+        if page[3] is not None:
+            return
+
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    src_db = root / 'source' / 'intake.db'
+    dst_db = root / 'target' / 'mirror.db'
+    src_db.parent.mkdir()
+    dst_db.parent.mkdir()
+    sqlite3.connect(src_db).execute('PRAGMA journal_mode=WAL').close()
+
+    intake = calibrated_intake(src_db)
+    for eid, tick, payload in [('a', 100, b'old-a'),
+                               ('m', 100, b'old-m'),
+                               ('z', 200, b'z-stable')]:
+        assert intake.submit('P', eid, tick, payload, 10 ** 12, tick) == 'accepted'
+    intake.close()
+
+    # The already deployed previous version.
+    old_src, old_dst = ReplicaSource(src_db, 'v1'), ReplicaTarget(dst_db, 'v1')
+    deliver(old_src, old_dst, 16)
+    old_src.close()
+    old_dst.close()
+    print('previous version keys:', [r[1] for r in read_replica(dst_db)[2]])
+
+    # New refresh, one row per page. The first pull starts at the Python-min
+    # key immediately -- no wait for the freeze.
+    rid = 'v2'
+    src, dst = ReplicaSource(src_db, rid), ReplicaTarget(dst_db, rid)
+    page1 = src.pull(1)
+    print('first page key:', page1[2][0][1], page1[2][0][2])
+    dst.receive(page1)
+    print('visible after normal page:', read_replica(dst_db)[0])
+
+    # Ack lost after the target committed: close and reopen BOTH ends with the
+    # same refresh id; the unacked page is byte-identical and replay is free.
+    src.close()
+    dst.close()
+    src, dst = ReplicaSource(src_db, rid), ReplicaTarget(dst_db, rid)
+    assert src.pull(1) == page1
+    assert dst.receive(page1) == 1
+    src.ack(1)
+
+    # Source keeps working between calls: purge old a/m, then a fresh
+    # MultiPeerIntake instance re-admits P/a with new bytes/interval and P/0
+    # which sorts before the already scanned P/a.
+    print('purge count:', purge_before(src_db, 101))
+    intake = calibrated_intake(src_db)
+    assert intake.submit('P', 'a', 300, b'new-a', 10 ** 12, 300) == 'accepted'
+    assert intake.submit('P', '0', 900, b'zero', 10 ** 12, 900) == 'accepted'
+    intake.close()
+    ck = sqlite3.connect(src_db)
+    ck.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    ck.close()
+
+    page2 = src.pull(1)              # unchanged P/z, prefetched once
+    dst.receive(page2)
+    src.ack(2)
+    assert src.pull(1) is None       # prefetch exhausted: freeze is now legal
+    fence = src.freeze()
+    print('fence:', fence)
+
+    # Correction pages reconcile the frozen view; the final page carries fence.
+    final = None
+    while True:
+        page = src.pull(1)
+        if page is None:
+            break
+        if page[3] is not None:
+            final = page
+            break
+        dst.receive(page)
+        src.ack(page[1])
+    print('visible before final:', read_replica(dst_db)[0])
+    dst.receive(final)               # one transaction: switch to the new copy
+    snap = read_replica(dst_db)
+    print('new version:', snap[0],
+          [(r[1], r[2], r[3], r[4]) for r in snap[2]])
+
+    # Final acknowledgement lost too: reopen both ends and replay the
+    # unacked final page; the target returns the same page number and the
+    # activated version is unchanged.
+    src.close()
+    dst.close()
+    src, dst = ReplicaSource(src_db, rid), ReplicaTarget(dst_db, rid)
+    assert src.pull(1) == final
+    assert dst.receive(final) == final[1]
+    src.ack(final[1])
+    print('after final-receipt recovery:',
+          [(r[1], r[2], r[3], r[4]) for r in read_replica(dst_db)[2]])
+```
+
+Output (the fence is content-derived and stable across runs; temp paths are
+not printed):
+
+```text
+previous version keys: ['a', 'm', 'z']
+first page key: P a
+visible after normal page: v1
+purge count: 2
+fence: fence-adff95cba5d7078409fe9a6b025221dfcdd3144fa973e5
+visible before final: v1
+new version: v2 [('0', b'zero', 900, 900), ('a', b'new-a', 300, 300), ('z', b'z-stable', 200, 200)]
+after final-receipt recovery: [('0', b'zero', 900, 900), ('a', b'new-a', 300, 300), ('z', b'z-stable', 200, 200)]
+```
+
+How to read it:
+
+1. **Prefetch starts immediately.** The first `pull(1)` returns the Python-min
+   key `P/a` even though the freeze has not happened; those pages are build
+   material from evolving commit views, which is why a later changed `P/a` is
+   reconciled by a correction put.
+2. **Freeze is the delivery point.** `freeze()` is legal only after a `pull`
+   returned `None` (scan exhausted). It pins the exact committed rows/bytes at
+   that call; the post-freeze purge and `P/post` write in the full acceptance
+   scenario cannot change the stream.
+3. **The reader switches once, at the final page.** Normal pages only build the
+   per-refresh staging copy; `read_replica` still returns `v1` up to (but not
+   including) the ordered final `receive`. The final page commits the staging
+   replacement and the current pointer together.
+4. **Receipt loss is a replay, not a rebuild.** The unacked page is stored
+   verbatim on the source side and re-pulled identically after reopening; the
+   target dedupes its last received page. The same recovery works for the
+   final page after activation.
+
+The full caller acceptance scenario from the task brief is in
+`test_replica_refresh.py`: the `P/a, P/m, P/z` previous version; the `limit=1`
+`P/a` pause with close/reopen, identical replay, tampered/skip/stale/wrong-id
+rejections and the old version still readable; the two purge counts (2 and 2),
+the new `MultiPeerIntake` re-admission of changed `P/a` plus the
+before-cursor `P/0` and the independent checkpoint; the frozen exact set
+`{P/0, new P/a, P/z}` after post-freeze cleanup of new `P/a`/`P/z` and the
+`P/post` write; the source-directory move while the final page is received;
+the final-receipt-loss replay and stable read; the target validation matrix;
+sequential refreshes on one mirror; the one-refresh guard; and the 24 full
+64 KiB rows / `limit=1` pause measurement (growth about 100 KiB against the
+`256 KiB + 64 KiB` bound with byte-identical re-pull). Run it with:
+
+```sh
+python3 -B -m unittest test_replica_refresh -v
+```
+
+The existing `test_multi_peer.py`, `test_rolling.py`, `test_cohort.py`,
+`test_incident_archive.py` and `test_clock_gate.py` suites remain green
+unchanged; the feature is additive (`replica_refresh.py`,
+`replica_example.py`, `test_replica_refresh.py`) and does not modify the
+intake, purge, cohort or archive paths.
