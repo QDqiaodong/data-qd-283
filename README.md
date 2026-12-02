@@ -126,3 +126,111 @@ How to read it:
 3. **Why the timed-out reply belongs to no next probe.** Request #1 is expired at the call start because `now >= started + probe_timeout` (`13 >= 10 + 3`); its queued reply is read from request #1's own socket and discarded as late. Replies are matched to an exchange by the request socket/return address plus the configured source peer and the four timestamp constraints against that request's `started` and the receive tick. A reply for an expired, cancelled or completed request can never become a calibration sample, and the old reply's timestamps describe the old exchange — attributing them to probe #2 would merge two exchanges. The same `advance(13)` therefore opens probe #2 on a new socket with a new return port (`new return address? True`). The valid answer to probe #2, checked against `started=13` and the tick-14 receive, gives offset interval `[91, 91]`; remote time `100` maps to local interval `[9, 9]`, which lies inside the freshness window `[14-10, 14] = [4, 14]`, so `P/reading` is admitted once as `('P', 'reading', b'hello', 9, 9)`.
 
 The end-to-end acceptance scenario from the task brief (three peers P/R/Q, slot priority by deadline, pre-queued stale reply, wrong-source and bad packets, per-peer calibration contradiction, exact SQLite intervals and one insert per event) is in `test_multi_peer.py` and runs with the same unittest command above.
+
+## Shared-tick cohorts for downstream delivery
+
+The intake proves each event's own freshness. A downstream round needs a
+stronger property: one local tick that every requested device can cover, so
+all of their readings describe the same instant. `CohortReader` provides that
+view over the same SQLite file and `purge_before` retires old rows.
+
+* `CohortReader(path)` opens the existing `MultiPeerIntake` database file; it
+  can be open at the same time as the collector and as another reader. A
+  process may interleave any number of connections but should keep at most two
+  readers, each with at most one delivery in progress. Calls are synchronous;
+  pause between calls freely (no threads are required).
+* `reader.select(peers, start, end)` takes 1–16 distinct peer names in the
+  caller's delivery order and `start <= end` (ticks in `[0, 10**12]`). It picks
+  the smallest integer `cut` in `[start, end]` that lies inside the union of
+  committed closed intervals `[earliest, latest]` of *every* requested peer (a
+  per-device hull is not enough: gaps between its rows are not covered). For
+  each peer it then takes the reading covering `cut` whose `event_id` is
+  smallest in Python string order — never the SQLite rowid order. It returns
+  `(cut, ((peer, event_id, length), ...))` with `length` the payload's byte
+  size, or `None` when no such tick exists. `None` has no delivery side effect,
+  so the same reader may be retried after the collector appends more rows.
+  A successful selection freezes the reader: later `select` calls raise
+  `RuntimeError` and a new round needs a new object.
+* `reader.pull(limit)` returns `(peer, event_id, offset, data)`: up to `limit`
+  (1–16384) contiguous **raw** bytes of the current member starting at its
+  confirmed offset. A block never spans members, `data` is `bytes` and is only
+  empty when the member itself is empty (zero-byte members appear in the
+  selection but are skipped when reading). It returns `None` only once every
+  member's bytes are confirmed. Bytes count as delivered only after
+  `reader.ack(n)` confirms the first `n` (0–block length) bytes of the most
+  recently returned block; pulling again without an `ack` re-reads the same
+  unacknowledged offset, and after a short `ack` the next pull starts at the
+  confirmed offset without skipping or repeating bytes. `ack` raises
+  `RuntimeError` when no block is awaiting confirmation. Using either method
+  before a successful selection, or after `close()`, raises `RuntimeError`;
+  invalid arguments raise `ValueError` and change nothing. Underlying read
+  errors propagate without advancing the offset or replacing the pending
+  block. `close()` is idempotent, abandons unconfirmed delivery and releases
+  the reader's private staging.
+* `purge_before(path, tick)` deletes, on its own connection in one transaction,
+  every committed row whose `latest < tick` and returns the number of rows
+  removed. Rows with `latest == tick` stay and later intake keeps the original
+  admission rules. It can run while another reader is paused: a reader that
+  already selected keeps delivering its original bytes from a private snapshot
+  spool even after the rows are gone, while `MultiPeerIntake.records()` and new
+  readers see only surviving rows and later writes. Two readers never advance
+  each other's offsets.
+* Staging is bounded. A cohort is held in memory only below 128 KiB; larger
+  cohorts are spooled to an unnamed temporary file (served with `os.pread`) and
+  released when reading finishes or the reader closes, so the spool never
+  exceeds the selected cohort's total bytes. With sixteen 64 KiB payloads the
+  whole select-and-consume cycle adds under 640 KiB of Python heap
+  (`tracemalloc`).
+
+### Minimal runnable example
+
+`cohort_example.py` uses real rows in a temporary SQLite database (the module
+seeds each peer's calibration with one exact sample so the intervals are
+deterministic). It shows a window with no shared tick, a retry on the same
+reader, a short acknowledgement, and a purge that happens mid-delivery:
+
+```python
+from clock_gate import CohortReader, purge_before
+
+reader = CohortReader(path)
+reader.select(['P', 'Q'], 90, 97)          # -> None: no shared tick yet
+reader.select(['P', 'Q'], 90, 120)         # -> (98, (('P', 'e1', 12), ('Q', 'e0', 12)))
+
+print(reader.pull(4))                      # ('P', 'e1', 0, b'P-e1')
+reader.ack(2)                              # confirm only two bytes
+print(reader.pull(4))                      # ('P', 'e1', 2, b'e1-p')
+reader.ack(4)
+print(reader.pull(100))                    # ('P', 'e1', 6, b'ayload')
+reader.ack(6)
+
+purge_before(path, 104)                    # deletes all three rows above
+print(reader.pull(100))                    # ('Q', 'e0', 0, b'Q-e0-payload')
+reader.ack(12)
+print(reader.pull(100))                    # None: cohort fully confirmed
+reader.close()
+```
+
+Run it:
+
+```sh
+python3 -B cohort_example.py
+```
+
+Output:
+
+```text
+window ending at 97 -> None
+retry after intake -> (98, (('P', 'e1', 12), ('Q', 'e0', 12)))
+pull  -> ('P', 'e1', 0, b'P-e1')
+resume at 2 -> ('P', 'e1', 2, b'e1-p')
+rest of P/e1 -> ('P', 'e1', 6, b'ayload')
+first of Q/e0 -> ('Q', 'e0', 0, b'Q-e0-payload')
+purged rows -> 3
+still deliverable -> ('Q', 'e0', 0, b'Q-e0-payload')
+done -> None
+```
+
+The acceptance tests for this interface are in `test_cohort.py`: the opening
+`P/e0=[92,97]` / `Q/e0=[98,103]` retry, smallest shared tick, `event_id` string
+order, short acks, purge during a paused delivery, two independent readers, and
+the sixteen-full-payload heap budget.

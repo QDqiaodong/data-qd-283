@@ -1,8 +1,10 @@
 """Calibrate independent tick domains and admit only provably fresh events."""
 import ipaddress
+import os
 import sqlite3
 import struct
 import socket
+import tempfile
 from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
@@ -17,6 +19,7 @@ MAX_EVENT_IDENTITIES = 64
 MAX_PROBE_SENDS = 64
 MAX_NAME_LENGTH = 64
 MAX_PAYLOAD_BYTES = 64 * 1024
+MAX_PULL_BYTES = 16 * 1024
 TICK_LIMIT = 10 ** 12
 
 STATUS_PENDING = 'pending'
@@ -546,3 +549,332 @@ class MultiPeerIntake:
             (event.peer, event.event_id, event.payload, earliest, latest))
         self._db.commit()
         return event.status
+
+
+class _Spool:
+    """Bound the original payloads selected by one :class:`CohortReader`.
+
+    Large batches must not be resident in Python memory while the downstream
+    consumer trickles through them.  Small cohorts stay in memory; large ones
+    are spooled to an unnamed, already-unlinked temporary file and served back
+    through ``pread`` without advancing any offset.
+    """
+
+    def __init__(self, total, use_disk):
+        self._memory = None if use_disk else bytearray()
+        self._file = tempfile.TemporaryFile() if use_disk else None
+        self._size = total
+        self._closed = False
+
+    def write(self, data):
+        # Spooling is done incrementally by the reader, one payload at a time,
+        # so the producer never holds the whole cohort either.
+        if self._file is not None:
+            self._file.write(data)
+        else:
+            self._memory.extend(data)
+
+    def read(self, offset, length):
+        if length <= 0:
+            return b''
+        if self._memory is not None:
+            return bytes(self._memory[offset:offset + length])
+        return os.pread(self._file.fileno(), length, offset)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._file is not None:
+            file, self._file = self._file, None
+            file.close()
+        self._memory = None
+
+
+def _merge_intervals(rows):
+    """Merge ``(earliest, latest)`` rows into sorted disjoint closed intervals."""
+    ordered = sorted((int(low), int(high)) for low, high in rows)
+    merged = []
+    for low, high in ordered:
+        if merged and low <= merged[-1][1] + 1:
+            if high > merged[-1][1]:
+                merged[-1][1] = high
+        else:
+            merged.append([low, high])
+    return [(low, high) for low, high in merged]
+
+
+def _intersect_intervals(left, right):
+    """Intersect two sorted disjoint interval lists."""
+    result = []
+    i = j = 0
+    while i < len(left) and j < len(right):
+        low = max(left[i][0], right[j][0])
+        high = min(left[i][1], right[j][1])
+        if low <= high:
+            result.append((low, high))
+        if left[i][1] < right[j][1]:
+            i += 1
+        else:
+            j += 1
+    return result
+
+
+@dataclass
+class _Member:
+    peer: str
+    event_id: str
+    length: int
+    base: int  # offset of this member in the cohort spool
+
+
+class CohortReader:
+    """Deliver one fixed cohort of payloads that share a local tick.
+
+    A reader selects at most once.  Afterwards it exposes a resumable byte
+    stream over the *original* payloads of the selected events, in the order
+    the caller requested them.  All selection happens against a single
+    snapshot connection; delivery is driven exclusively by ``pull``/``ack`` so
+    the caller may pause between any two calls.  ``purge_before`` on another
+    connection never hides bytes from a reader that already selected.
+    """
+
+    # Below this total the cohort is kept in Python memory; above it, on disk.
+    _MEMORY_LIMIT = 128 * 1024
+
+    def __init__(self, path):
+        self.path = path
+        self._members = None
+        self._spool = None
+        self._index = 0
+        self._offset = 0
+        self._pending = None  # (member index, end offset relative to member)
+        self._cut = None
+        self._done = False
+        self._closed = False
+
+    # ------------------------------------------------------------------ public
+
+    def select(self, peers, start, end):
+        """Choose the earliest shared tick and freeze this reader's cohort.
+
+        Returns ``(cut, ((peer, event_id, length), ...))`` or ``None``.
+        """
+        if self._closed:
+            raise RuntimeError('CohortReader is closed')
+        if self._members is not None:
+            raise RuntimeError('CohortReader has already selected')
+        if isinstance(peers, (str, bytes)):
+            raise ValueError('peers must be a sequence of names')
+        try:
+            names = list(peers)
+        except TypeError as exc:
+            raise ValueError('peers must be a sequence of names') from exc
+        if not 1 <= len(names) <= MAX_PEERS:
+            raise ValueError(f'peers must contain 1..{MAX_PEERS} names')
+        for index, name in enumerate(names):
+            _check_name(name)
+            if name in names[:index]:
+                raise ValueError('peer names must be distinct')
+        start = _check_tick(start, 'start')
+        end = _check_tick(end, 'end')
+        if start > end:
+            raise ValueError('start must not exceed end')
+
+        # A read transaction gives one consistent committed view even while
+        # the collector appends and purge_before deletes on other connections.
+        # The connection lives only while the cohort is materialized, so an
+        # idle or stalled reader holds no SQLite handle and cannot block a
+        # purge.  Selected bytes are served from the private spool afterwards.
+        db = sqlite3.connect(str(self.path))
+        db.isolation_level = None  # autocommit: every SELECT is a view
+        db.execute('BEGIN')
+        spool = None
+        try:
+            answer = self._choose(db, names, start, end)
+            if answer is None:
+                db.execute('COMMIT')
+                return None
+            cut, members = answer
+            spool = self._materialize(db, members)
+            db.execute('COMMIT')
+        except BaseException:
+            if spool is not None:
+                spool.close()
+            try:
+                db.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            db.close()
+
+        self._spool = spool
+        self._members = members
+        self._cut = cut
+        return cut, tuple((m.peer, m.event_id, m.length) for m in self._members)
+
+    def pull(self, limit):
+        """Return ``(peer, event_id, offset, data)`` from the acked offset.
+
+        The block is contiguous, belongs to a single member and is at most
+        ``limit`` bytes.  Bytes count as delivered only once ``ack`` confirms
+        them, so pulling again without ``ack`` re-reads from the same offset.
+        """
+        if self._closed:
+            raise RuntimeError('CohortReader is closed')
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_PULL_BYTES:
+            raise ValueError(f'limit must be an integer in [1, {MAX_PULL_BYTES}]')
+        if self._members is None:
+            raise RuntimeError('CohortReader has not selected a cohort')
+        if self._done:
+            return None
+
+        # A new pull without an ack re-reads the same unacknowledged offset;
+        # the acknowledgement then refers to the most recently returned block.
+        while self._index < len(self._members):
+            member = self._members[self._index]
+            if self._offset < member.length:
+                break
+            self._index += 1
+            self._offset = 0
+        if self._index >= len(self._members):
+            self._finish()
+            return None
+
+        member = self._members[self._index]
+        length = min(limit, member.length - self._offset)
+        data = self._spool.read(member.base + self._offset, length)
+        if len(data) != length:
+            # A failed/short underlying read must not advance delivery or
+            # replace the currently ack-able block.
+            raise OSError('short read from cohort spool')
+        self._pending = (self._index, self._offset + length)
+        return member.peer, member.event_id, self._offset, data
+
+    def ack(self, n):
+        """Acknowledge the first ``n`` bytes of the last pulled block."""
+        if self._closed:
+            raise RuntimeError('CohortReader is closed')
+        if self._pending is None:
+            raise RuntimeError('no pulled block is awaiting acknowledgement')
+        index, end = self._pending
+        available = end - self._offset
+        if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= available:
+            raise ValueError(f'n must be an integer in [0, {available}]')
+        self._offset += n
+        self._pending = None
+        member = self._members[index]
+        if (index == len(self._members) - 1 and self._offset == member.length):
+            # Last byte of the last member acknowledged: the cohort is done
+            # and its private staging can be released immediately.
+            self._finish()
+
+    def close(self):
+        """Abandon unacknowledged delivery and release the snapshot/spool."""
+        if self._closed:
+            return
+        self._closed = True
+        self._pending = None
+        self._index = 0
+        self._offset = 0
+        self._members = None
+        self._cut = None
+        self._done = True
+        if self._spool is not None:
+            spool, self._spool = self._spool, None
+            spool.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    # ------------------------------------------------------------- internals
+
+    def _finish(self):
+        self._done = True
+        if self._spool is not None:
+            spool, self._spool = self._spool, None
+            spool.close()
+
+    def _choose(self, db, peers, start, end):
+        # Coverage per peer is the union of its committed closed intervals,
+        # not the single hull [MIN(earliest), MAX(latest)]: a device's rows may
+        # leave gaps, and a tick inside the hull need not be covered at all.
+        common = None
+        for peer in peers:
+            intervals = _merge_intervals(
+                db.execute(
+                    'SELECT earliest, latest FROM accepted WHERE peer = ?',
+                    (peer,)).fetchall())
+            if not intervals:
+                return None  # a requested peer has no committed reading
+            common = intervals if common is None else _intersect_intervals(common, intervals)
+            if not common:
+                return None
+
+        cut = None
+        for low, high in common:
+            candidate = max(low, start)
+            if candidate <= min(high, end):
+                cut = candidate
+                break
+        if cut is None:
+            return None
+
+        lowest = {}
+        lengths = {}
+        for peer in peers:
+            # Choose by Python string order explicitly; SQLite rowid order and
+            # its collation must never decide which reading is delivered.
+            rows = db.execute(
+                'SELECT event_id, length(payload) FROM accepted '
+                'WHERE peer = ? AND earliest <= ? AND latest >= ?',
+                (peer, cut, cut)).fetchall()
+            if not rows:  # pragma: no cover - implied by coverage above
+                return None
+            event_id, length = min(rows, key=lambda row: row[0])
+            lowest[peer] = event_id
+            lengths[peer] = length
+
+        # Members follow the caller's delivery order; Python string order on
+        # event_id (never SQLite rowid order) chose each peer's reading.
+        return cut, [_Member(peer, lowest[peer], lengths[peer], 0)
+                     for peer in peers]
+
+    def _materialize(self, db, members):
+        total = sum(member.length for member in members)
+        spool = _Spool(total, total > self._MEMORY_LIMIT)
+        position = 0
+        try:
+            for member in members:
+                member.base = position
+                spool.write(self._payload(db, member))
+                position += member.length
+        except BaseException:
+            spool.close()
+            raise
+        return spool
+
+    def _payload(self, db, member):
+        row = db.execute(
+            'SELECT payload FROM accepted WHERE peer = ? AND event_id = ?',
+            (member.peer, member.event_id)).fetchone()
+        if row is None:  # pragma: no cover - within the select transaction
+            raise RuntimeError('selected row disappeared from the snapshot')
+        return row[0]
+
+
+def purge_before(path, tick):
+    """Delete every committed row whose ``latest`` is below ``tick``.
+
+    The delete runs in one transaction on its own connection, so it can run
+    while a collector appends or a reader drains.  Rows with ``latest == tick``
+    are kept.  Returns the number of rows actually deleted.
+    """
+    tick = _check_tick(tick, 'tick')
+    with closing(sqlite3.connect(str(path))) as db, db:
+        cursor = db.execute('DELETE FROM accepted WHERE latest < ?', (tick,))
+        return cursor.rowcount
