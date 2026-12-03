@@ -28,6 +28,24 @@ verification, from its second replica: at most two ``get`` calls and at most
 ``2 * 8192`` returned bytes per block, i.e. at most ``2K * 8192`` bytes
 returned to the reader (the acceptance budget is ``3K * 8192``, including
 bad bytes and retries).
+
+Offline repair after a medium is retired
+----------------------------------------
+``repair_incident`` re-establishes single-medium fault tolerance when one of
+the three original media has been permanently retired, using only the original
+catalog, its independently trusted receipt, the two surviving media and one
+spare medium.  Every old replica named by the catalog is re-verified by its
+catalog length and SHA-256: an online medium is never assumed to hold a good
+copy.  A logical block with no verifiable copy on either survivor is
+``unrecoverable`` (and no ``put`` is attempted); blocks that still have two
+good copies need no write; each block left with exactly one good copy is
+re-replicated once, onto a *different* medium, under per-medium append quotas.
+New objects use fresh ``{archive}.r{repair}.b{block}`` keys, so old objects are
+never overwritten or deleted and the original catalog is never rewritten.  The
+published ``layout`` is a separate receipted bytes document that only locates
+verified replicas; an :class:`IncidentArchive` opened with ``repair=`` verifies
+both trusted receipts at construction (without reading media) and then
+re-validates every recovered block against the original catalog hashes.
 """
 
 import base64
@@ -52,15 +70,28 @@ from clock_gate import (
 BLOCK_SIZE = 8192
 MAX_SEAL_ROWS = 512
 MAX_CATALOG_BYTES = 2 * 1024 * 1024
+MAX_LAYOUT_BYTES = 4 * 1024 * 1024
 MAX_MEDIA = 3
 CATALOG_FORMAT = 'incident-archive-catalog/v1'
 CATALOG_VERSION = 1
+LAYOUT_FORMAT = 'incident-archive-layout/v1'
+LAYOUT_VERSION = 1
+MAX_SLOT_QUOTA = 4096
+MAX_KEY_BYTES = 256
 
 STATUS_OK = 'ok'
 STATUS_UNAVAILABLE = 'unavailable'
+STATUS_UNRECOVERABLE = 'unrecoverable'
+STATUS_NO_CAPACITY = 'no_capacity'
 
 _RECEIPT_RE = re.compile(r'^[0-9a-f]{64}$')
 _ARCHIVE_ID_RE = re.compile(r'^[0-9a-f]{32}$')
+_REPAIR_ID_RE = re.compile(r'^[0-9a-f]{32}$')
+# Original sealed objects look like "<32 hex>.b<i>.r<0|1>"; repair objects use
+# a distinct "<32 hex>.r<32 hex>.b<i>" shape so they can never collide with an
+# existing key.
+_OLD_KEY_RE = re.compile(r'^[0-9a-f]{32}\.b(\d+)\.r[01]$')
+_NEW_KEY_RE = re.compile(r'^[0-9a-f]{32}\.r[0-9a-f]{32}\.b(\d+)$')
 
 # Balanced cycle of media pairs.  Cycling these pairs over block indices gives
 # each medium at most ceil(2M/3) replica objects while keeping the two copies
@@ -462,6 +493,403 @@ def _parse_catalog(catalog_bytes):
     )
 
 
+def _verify_receipt(document, receipt):
+    """Check an independently trusted SHA-256 receipt against ``document``.
+
+    Accepts the digest as a 64-char lowercase hex string, 64 ASCII hex bytes
+    or 32 raw digest bytes.  Raises ``ValueError`` on any mismatch or bad
+    shape; constant-time comparison keeps the trusted digest from leaking.
+    """
+    digest_hex = hashlib.sha256(document).hexdigest()
+    digest_raw = bytes.fromhex(digest_hex)
+    if isinstance(receipt, (bytes, bytearray)):
+        receipt_bytes = bytes(receipt)
+        if len(receipt_bytes) == 32:
+            if not hmac.compare_digest(digest_raw, receipt_bytes):
+                raise ValueError('receipt does not match the trusted digest')
+            return
+        if len(receipt_bytes) == 64:
+            try:
+                receipt_text = receipt_bytes.decode('ascii')
+            except UnicodeDecodeError as exc:
+                raise ValueError(
+                    'receipt must be a lowercase SHA-256 hex digest') from exc
+            if (not _RECEIPT_RE.fullmatch(receipt_text)
+                    or not hmac.compare_digest(digest_hex, receipt_text)):
+                raise ValueError('receipt does not match the trusted digest')
+            return
+        raise ValueError('receipt must be a lowercase SHA-256 hex digest')
+    if isinstance(receipt, str):
+        if (not _RECEIPT_RE.fullmatch(receipt)
+                or not hmac.compare_digest(digest_hex, receipt)):
+            raise ValueError('receipt does not match the trusted digest')
+        return
+    raise ValueError('receipt must be a lowercase SHA-256 hex digest')
+
+
+@dataclass(frozen=True)
+class _Layout:
+    repair_id: str
+    archive_id: str
+    catalog_receipt: str
+    media: tuple
+    repaired: tuple
+    blocks: tuple
+
+
+def _parse_layout(layout_bytes, catalog, active_names, expected_catalog_receipt):
+    """Strictly validate a repair layout against the parsed original catalog.
+
+    ``catalog`` is an already parsed, already receipt-verified ``_Catalog`` and
+    ``active_names`` is the ordered tuple of currently valid media names.  The
+    layout may only locate objects on those media, must be bound to this exact
+    archive and catalog receipt, and every referenced old replica must be one
+    the catalog itself names.  No medium is read here.
+    """
+    if not isinstance(layout_bytes, bytes):
+        raise ValueError('repair layout must be bytes')
+    if len(layout_bytes) > MAX_LAYOUT_BYTES:
+        raise ValueError('repair layout exceeds the 4 MiB limit')
+    try:
+        obj = json.loads(layout_bytes.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError('repair layout is not valid UTF-8 JSON') from exc
+    if not isinstance(obj, dict):
+        raise ValueError('repair layout must be a JSON object')
+    if obj.get('format') != LAYOUT_FORMAT:
+        raise ValueError('unknown repair layout format')
+    if obj.get('version') != LAYOUT_VERSION:
+        raise ValueError('unsupported repair layout version')
+
+    repair_id = obj.get('repair')
+    if not isinstance(repair_id, str) or not _REPAIR_ID_RE.fullmatch(repair_id):
+        raise ValueError('repair layout repair id is invalid')
+    archive_id = obj.get('archive')
+    if not isinstance(archive_id, str) or archive_id != catalog.archive_id:
+        raise ValueError('repair layout is bound to a different archive')
+    catalog_receipt = obj.get('catalog_receipt')
+    if (not isinstance(catalog_receipt, str)
+            or not _RECEIPT_RE.fullmatch(catalog_receipt)
+            or not hmac.compare_digest(catalog_receipt, expected_catalog_receipt)):
+        raise ValueError('repair layout catalog binding is invalid')
+
+    media_raw = obj.get('media')
+    if not isinstance(media_raw, list) or len(media_raw) != MAX_MEDIA:
+        raise ValueError('repair layout must name exactly three media')
+    media_names = []
+    seen = set()
+    for name in media_raw:
+        try:
+            _check_name(name)
+        except ValueError as exc:
+            raise ValueError('repair layout contains an invalid media name') from exc
+        if name in seen:
+            raise ValueError('repair layout media names must be distinct')
+        seen.add(name)
+        media_names.append(name)
+    media_names = tuple(media_names)
+    if media_names != tuple(active_names):
+        raise ValueError('repair layout media set does not match the valid media')
+    media_index = {name: index for index, name in enumerate(media_names)}
+
+    blocks_raw = obj.get('blocks')
+    if not isinstance(blocks_raw, list) or len(blocks_raw) != len(catalog.block_hashes):
+        raise ValueError('repair layout block count does not match the catalog')
+
+    repaired_raw = obj.get('repaired')
+    if not isinstance(repaired_raw, list) or any(
+            not _is_int(value) or not 0 <= value < len(blocks_raw)
+            for value in repaired_raw):
+        raise ValueError('repair layout repaired-block list is invalid')
+    if len(set(repaired_raw)) != len(repaired_raw):
+        raise ValueError('repair layout repaired-block list has duplicates')
+
+    blocks = []
+    for block_index, record in enumerate(blocks_raw):
+        if not isinstance(record, dict) or len(record) != 2:
+            raise ValueError('repair layout block record must be a 2-field object')
+        locations = record.get('locs')
+        if record.get('block') != block_index or not isinstance(locations, list):
+            raise ValueError('repair layout block records are mis-ordered')
+        if len(locations) != 2:
+            raise ValueError('every repair block must declare two locations')
+        parsed_locations = []
+        loc_media = set()
+        for location in locations:
+            if (not isinstance(location, list) or len(location) != 2
+                    or not all(isinstance(part, str) for part in location)):
+                raise ValueError('repair layout location must be two strings')
+            name, key = location
+            if name not in media_index:
+                raise ValueError('repair layout references an invalid medium')
+            if not key or len(key.encode('utf-8')) > MAX_KEY_BYTES:
+                raise ValueError('repair layout object key is invalid')
+            old_match = _OLD_KEY_RE.fullmatch(key)
+            new_match = _NEW_KEY_RE.fullmatch(key)
+            if old_match is not None:
+                # An old-style object must be exactly the catalog replica it
+                # claims to be, and its medium must be one of the catalog pair.
+                if int(old_match.group(1)) != block_index:
+                    raise ValueError('repair layout old key targets another block')
+                first, second = _PAIRS[block_index % len(_PAIRS)]
+                allowed = {catalog.media[first], catalog.media[second]}
+                if name not in allowed:
+                    raise ValueError('repair layout old replica is not a catalog copy')
+                expected_key = f'{catalog.archive_id}.b{block_index}.r'
+                if not key.startswith(expected_key):
+                    raise ValueError('repair layout old key belongs to another archive')
+            elif new_match is not None:
+                if int(new_match.group(1)) != block_index:
+                    raise ValueError('repair layout new key targets another block')
+                expected_prefix = f'{catalog.archive_id}.r{repair_id}.b'
+                if not key.startswith(expected_prefix):
+                    raise ValueError('repair layout new key belongs to another repair')
+            else:
+                raise ValueError('repair layout object key has an unknown shape')
+            if name in loc_media:
+                raise ValueError('the two replicas of a block must use distinct media')
+            loc_media.add(name)
+            parsed_locations.append((name, key))
+        blocks.append(tuple(parsed_locations))
+
+    return _Layout(
+        repair_id=repair_id, archive_id=archive_id,
+        catalog_receipt=catalog_receipt, media=media_names,
+        repaired=tuple(repaired_raw), blocks=tuple(blocks),
+    )
+
+
+def _repair_scan_block(media, survivor_names, catalog, block_index):
+    """Verify the catalog-named old replicas of one block on survivor media.
+
+    Returns ``(good, bad)`` where ``good`` is a tuple of media names holding a
+    length/hash-verified replica and ``bad`` names the survivor copies that are
+    missing, unreadable or corrupt.  Only objects the catalog itself points at
+    are ever read; nothing here writes.
+    """
+    expected_digest = catalog.block_hashes[block_index]
+    expected_length = (catalog.tail_len if block_index == len(catalog.block_hashes) - 1
+                       else BLOCK_SIZE)
+    first, second = _PAIRS[block_index % len(_PAIRS)]
+    catalog_locations = (
+        (catalog.media[first], f'{catalog.archive_id}.b{block_index}.r0'),
+        (catalog.media[second], f'{catalog.archive_id}.b{block_index}.r1'),
+    )
+    good = []
+    bad = []
+    for name, key in catalog_locations:
+        if name not in survivor_names:
+            # This copy lived on the retired medium; it is not a readable
+            # survivor and the retired name is never looked up in ``media``.
+            continue
+        try:
+            data = media[name].get(key)
+        except (OSError, KeyError):
+            bad.append(name)
+            continue
+        if not isinstance(data, (bytes, bytearray)):
+            bad.append(name)
+            continue
+        data = bytes(data)
+        if (len(data) != expected_length
+                or hashlib.sha256(data).hexdigest() != expected_digest):
+            bad.append(name)
+        else:
+            good.append(name)
+    return tuple(good), tuple(bad)
+
+
+def repair_incident(catalog, receipt, media, *, retired, spare, slots):
+    """Offline repair that restores single-medium fault tolerance.
+
+    Returns one of:
+
+    * ``('ok', layout, layout_receipt)`` after every required append has
+      succeeded and been verified against the original catalog;
+    * ``('unrecoverable', None, None)`` when some logical block has no
+      verifiable original replica on either surviving medium;
+    * ``('no_capacity', None, None)`` when the per-medium append quotas cannot
+      hold a valid re-replication plan.
+
+    The two failure statuses never call ``put``.  Invalid arguments raise
+    ``ValueError`` before any media access; a media ``put`` failure propagates
+    ``OSError`` and no layout/receipt is delivered (already written new keys
+    stay behind as unpublished orphans and a retry uses a fresh repair id).
+    """
+    if isinstance(catalog, bytearray):
+        catalog = bytes(catalog)
+    if not isinstance(catalog, bytes) or len(catalog) > MAX_CATALOG_BYTES:
+        raise ValueError('catalog must be bytes no larger than 2 MiB')
+    # Trust the original catalog through its independent receipt before any
+    # medium is touched.
+    _verify_receipt(catalog, receipt)
+    parsed = _parse_catalog(catalog)
+    catalog_receipt = hashlib.sha256(catalog).hexdigest()
+
+    try:
+        _check_name(retired)
+        _check_name(spare)
+    except ValueError as exc:
+        raise ValueError('retired/spare media name is invalid') from exc
+    if retired == spare:
+        raise ValueError('spare must be a different medium from retired')
+    if retired not in parsed.media:
+        raise ValueError('retired must name one of the catalog media')
+    if spare in parsed.media:
+        raise ValueError('spare must not be one of the original catalog media')
+
+    if not isinstance(slots, Mapping):
+        raise ValueError('slots must map media names to append quotas')
+    for name, quota in slots.items():
+        if not isinstance(name, str) or not (
+                _is_int(quota) and 0 <= quota <= MAX_SLOT_QUOTA):
+            raise ValueError('each slot quota must be an int in [0, 4096]')
+
+    survivors = tuple(name for name in parsed.media if name != retired)
+    active_names = tuple(sorted((survivors[0], survivors[1], spare)))
+    expected_names = set(active_names)
+    if set(slots) != expected_names:
+        raise ValueError('slots must provide one quota for each of the three valid media')
+    if not isinstance(media, Mapping) or set(media) != expected_names:
+        raise ValueError(
+            'media must map exactly the two survivors and the spare by name')
+    for name in active_names:
+        obj = media[name]
+        if not callable(getattr(obj, 'put', None)) or not callable(getattr(obj, 'get', None)):
+            raise ValueError('each media object must provide put(key, data) and get(key)')
+    quotas = {name: slots[name] for name in active_names}
+
+    block_count = len(parsed.block_hashes)
+    if block_count == 0:
+        # A valid empty archive needs no objects and no quota: publish a
+        # zero-block layout bound to the same catalog so the repaired reader
+        # has the same trusted entry points.
+        repair_id = uuid.uuid4().hex
+        return _publish_layout(parsed, catalog_receipt, repair_id,
+                               active_names, (), ())
+
+    # Phase 1: verify every catalog-named survivor replica.  State per block is
+    # three small ints plus, for single-copy blocks, the one good medium name;
+    # block bytes are released as soon as their hash is checked, so a 4096-block
+    # incident never accumulates its body on the Python heap.
+    good01 = bytearray(block_count)       # bit0/bit1 -> survivor index holds a good copy
+    needs_repair = []                     # block indices with exactly one good copy
+    survivor_index = {name: index for index, name in enumerate(survivors)}
+    for block_index in range(block_count):
+        good, _bad = _repair_scan_block(media, survivors, parsed, block_index)
+        if not good:
+            return STATUS_UNRECOVERABLE, None, None
+        flags = 0
+        for name in good:
+            flags |= 1 << survivor_index[name]
+        good01[block_index] = flags
+        if len(good) == 1:
+            needs_repair.append(block_index)
+
+    # Phase 2: plan one additional replica per single-copy block.  The new copy
+    # may land on either of the two *other* active media (never the medium that
+    # already holds the good copy).  Filling the other survivor first and only
+    # then the spare is optimal: it minimizes spare usage, so a plan rejected
+    # here cannot be made feasible by any other assignment.
+    used = {name: 0 for name in active_names}
+    assignment = {}
+    for block_index in needs_repair:
+        flags = good01[block_index]
+        good_survivor = survivors[0] if flags & 1 else survivors[1]
+        other_survivor = survivors[1] if flags & 1 else survivors[0]
+        if used[other_survivor] < quotas[other_survivor]:
+            target = other_survivor
+        elif used[spare] < quotas[spare]:
+            target = spare
+        else:
+            # No put has happened yet in this call: the capacity refusal is
+            # delivered with untouched media.
+            return STATUS_NO_CAPACITY, None, None
+        used[target] += 1
+        assignment[block_index] = target
+
+    # Phase 3: re-read each sole good copy, re-verify it against the catalog
+    # and append one fresh-key object on the assigned medium.  Read state is
+    # contractually stable within one repair, but the extra check guarantees a
+    # published object is itself catalog-verified; a write failure raises
+    # OSError and no layout or receipt is returned.
+    repair_id = uuid.uuid4().hex
+    for block_index in needs_repair:
+        good_survivor = survivors[0] if good01[block_index] & 1 else survivors[1]
+        target = assignment[block_index]
+        expected_digest = parsed.block_hashes[block_index]
+        expected_length = (parsed.tail_len
+                           if block_index == block_count - 1 else BLOCK_SIZE)
+        source_key = f'{parsed.archive_id}.b{block_index}.r'
+        # Recover the exact catalog replica key (r0/r1) for the good medium.
+        first, second = _PAIRS[block_index % len(_PAIRS)]
+        if parsed.media[first] == good_survivor:
+            source_key += '0'
+        else:
+            source_key += '1'
+        data = media[good_survivor].get(source_key)
+        if (not isinstance(data, (bytes, bytearray))
+                or len(bytes(data)) != expected_length
+                or hashlib.sha256(bytes(data)).hexdigest() != expected_digest):
+            raise OSError('repair source replica failed re-verification')
+        data = bytes(data)
+        new_key = f'{parsed.archive_id}.r{repair_id}.b{block_index}'
+        media[target].put(new_key, data)
+
+    # Phase 4: assemble the layout purely from verified locations.  Two-copy
+    # blocks keep their catalog replicas; repaired blocks keep their good old
+    # replica plus the freshly appended one.
+    layout_blocks = []
+    for block_index in range(block_count):
+        flags = good01[block_index]
+        locations = []
+        first, second = _PAIRS[block_index % len(_PAIRS)]
+        catalog_pair = (
+            (parsed.media[first], f'{parsed.archive_id}.b{block_index}.r0'),
+            (parsed.media[second], f'{parsed.archive_id}.b{block_index}.r1'),
+        )
+        if flags == 0b11:
+            for name, key in catalog_pair:
+                if name in survivor_index:
+                    locations.append([name, key])
+        else:
+            good_survivor = survivors[0] if flags & 1 else survivors[1]
+            for name, key in catalog_pair:
+                if name == good_survivor:
+                    locations.append([name, key])
+                    break
+            locations.append([
+                assignment[block_index],
+                f'{parsed.archive_id}.r{repair_id}.b{block_index}',
+            ])
+        layout_blocks.append({'block': block_index, 'locs': locations})
+
+    return _publish_layout(parsed, catalog_receipt, repair_id,
+                           active_names, tuple(needs_repair),
+                           tuple(layout_blocks))
+
+
+def _publish_layout(parsed, catalog_receipt, repair_id, active_names,
+                    repaired_blocks, layout_blocks):
+    """Serialize, bound and receipt the repair layout."""
+    layout = {
+        'format': LAYOUT_FORMAT,
+        'version': LAYOUT_VERSION,
+        'repair': repair_id,
+        'archive': parsed.archive_id,
+        'catalog_receipt': catalog_receipt,
+        'media': list(active_names),
+        'repaired': list(repaired_blocks),
+        'blocks': list(layout_blocks),
+    }
+    layout_bytes = json.dumps(
+        layout, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+    if len(layout_bytes) > MAX_LAYOUT_BYTES:
+        raise ValueError('repair layout exceeds the 4 MiB limit')
+    layout_receipt = hashlib.sha256(layout_bytes).hexdigest()
+    return STATUS_OK, layout_bytes, layout_receipt
+
+
 class IncidentArchive:
     """Read evidence from a receipted catalog plus the three sealed media.
 
@@ -472,7 +900,7 @@ class IncidentArchive:
     hash-verified, otherwise ``('unavailable', ())``.
     """
 
-    def __init__(self, catalog, receipt, media):
+    def __init__(self, catalog, receipt, media, *, repair=None):
         if isinstance(catalog, bytearray):
             catalog = bytes(catalog)
         if not isinstance(catalog, bytes):
@@ -480,35 +908,54 @@ class IncidentArchive:
         if len(catalog) > MAX_CATALOG_BYTES:
             raise ValueError('catalog exceeds the 2 MiB limit')
 
-        digest_hex = hashlib.sha256(catalog).hexdigest()
-        digest_raw = bytes.fromhex(digest_hex)
-        if isinstance(receipt, (bytes, bytearray)):
-            receipt_bytes = bytes(receipt)
-            if len(receipt_bytes) == 32:
-                if not hmac.compare_digest(digest_raw, receipt_bytes):
-                    raise ValueError('catalog receipt does not match the trusted receipt')
-            elif len(receipt_bytes) == 64:
-                try:
-                    receipt_text = receipt_bytes.decode('ascii')
-                except UnicodeDecodeError as exc:
-                    raise ValueError(
-                        'receipt must be a lowercase SHA-256 hex digest') from exc
-                if (not _RECEIPT_RE.fullmatch(receipt_text)
-                        or not hmac.compare_digest(digest_hex, receipt_text)):
-                    raise ValueError('catalog receipt does not match the trusted receipt')
-            else:
-                raise ValueError('receipt must be a lowercase SHA-256 hex digest')
-        elif isinstance(receipt, str):
-            if (not _RECEIPT_RE.fullmatch(receipt)
-                    or not hmac.compare_digest(digest_hex, receipt)):
-                raise ValueError('catalog receipt does not match the trusted receipt')
-        else:
-            raise ValueError('receipt must be a lowercase SHA-256 hex digest')
+        # Trust the original catalog through its independent receipt.
+        _verify_receipt(catalog, receipt)
 
         # Parsing is strict; any inconsistency is a ValueError and no media is
         # touched by the constructor.
         self._catalog = _parse_catalog(catalog)
         self._media = media
+        self._layout = None
+
+        if repair is not None:
+            if (not isinstance(repair, tuple) or len(repair) != 2
+                    or not isinstance(repair[0], (bytes, bytearray))):
+                raise ValueError('repair must be a (layout, layout_receipt) tuple')
+            layout_bytes, layout_receipt = repair
+            layout_bytes = bytes(layout_bytes)
+
+            # The repaired reader maps exactly the two surviving catalog media
+            # and one spare; the retired catalog name must never be present, so
+            # a query cannot be routed onto it.
+            if not isinstance(media, Mapping) or len(media) != MAX_MEDIA:
+                raise ValueError(
+                    'media must map exactly three distinct media names to objects')
+            media_seen = set()
+            for name in media:
+                _check_name(name)
+                if name in media_seen:
+                    raise ValueError('media names must be distinct')
+                media_seen.add(name)
+                obj = media[name]
+                if (not callable(getattr(obj, 'put', None))
+                        or not callable(getattr(obj, 'get', None))):
+                    raise ValueError(
+                        'each media object must provide put(key, data) and get(key)')
+            media_names = tuple(sorted(media_seen))
+            catalog_names = set(self._catalog.media)
+            survivors = media_seen & catalog_names
+            spares = media_seen - catalog_names
+            if len(survivors) != MAX_MEDIA - 1 or len(spares) != 1:
+                raise ValueError(
+                    'repair media must be the two catalog survivors plus one spare')
+
+            # The layout carries its own independently trusted receipt; parse
+            # it strictly and bind it to this catalog and this media set.  No
+            # medium is read by the constructor.
+            _verify_receipt(layout_bytes, layout_receipt)
+            self._layout = _parse_layout(
+                layout_bytes, self._catalog, media_names,
+                hashlib.sha256(catalog).hexdigest())
 
     # ------------------------------------------------------------------ public
 
@@ -573,6 +1020,13 @@ class IncidentArchive:
     # ------------------------------------------------------------- internals
 
     def _replica_locations(self, block_index):
+        if self._layout is not None:
+            # The repair layout names only verified locations on currently
+            # valid media; the retired medium can never appear here.  The
+            # freshly appended replica is listed first so healthy reads cost
+            # one get, but every returned object is still checked against the
+            # original catalog hash below.
+            return tuple(self._layout.blocks[block_index])
         first, second = _PAIRS[block_index % len(_PAIRS)]
         archive_id = self._catalog.archive_id
         names = self._catalog.media

@@ -550,6 +550,100 @@ required no media read. A `ValueError` from construction means the catalog or
 its receipt is wrong/tampered and must not be acted on; a `ValueError` from
 `query` means the peer/range is outside the sealed scope.
 
+### Offline repair when one medium is retired
+
+When one of the three sealed media is permanently retired (and the source
+SQLite is already gone), `repair_incident(catalog, receipt, media, *, retired,
+spare, slots)` restores single-medium fault tolerance offline.  It never opens
+the source database, never re-seals and never rewrites or deletes an old
+object: every `put` uses a fresh `{archive}.r{repair}.b{block}` key, so the
+original catalog and directories stay untouched and the retired medium is
+never addressed (the repair `media` mapping contains only the two survivors
+and the spare).
+
+* Every old replica named by the catalog is re-checked on the two survivors by
+  its catalog block length and SHA-256 — an online medium is never assumed to
+  hold a good copy.  If a logical block has no verifiable replica on either
+  survivor the result is `('unrecoverable', None, None)` with **zero** `put`
+  calls.  Blocks still holding two good copies need no write; each block left
+  with one good copy gets exactly one additional replica on a *different*
+  medium.
+* `slots` maps each of the three valid media names to an append quota, an
+  integer in `[0, 4096]` (booleans rejected).  Every `put` attempt — failed or
+  not — consumes one quota on its target medium and every object is still
+  1–8192 bytes.  If no quota-feasible overall assignment exists the result is
+  `('no_capacity', None, None)` again with zero `put` calls; survivor quota
+  counts, so a zero spare quota still succeeds when the two survivors can host
+  every needed replica.  A valid zero-block archive repairs successfully under
+  all-zero quotas.
+* On success the return is `('ok', layout, layout_receipt)`.  `layout` is a
+  separate receipted JSON `bytes` document of at most 4 MiB holding only
+  locating/verification metadata (no payloads), bound to the archive id and to
+  the original catalog receipt; `layout_receipt` is its lowercase SHA-256 hex
+  digest, saved independently like the catalog receipt.  A media `put` failure
+  raises `OSError`, delivers no layout/receipt and leaves old evidence intact;
+  already written new keys remain unpublished orphans and a retry starts a
+  fresh repair id.
+* A full 4096-block repair stays under 8 MiB of new Python heap measured by
+  `tracemalloc`: block bytes are verified and released one block at a time and
+  no temporary body copy is written.
+
+The next shift opens `IncidentArchive(catalog, receipt, media, repair=(layout,
+layout_receipt))`.  Construction verifies **both** trusted receipts (catalog
+and layout), checks the layout's binding to this exact archive, its media set
+(two catalog survivors plus the spare) and every referenced key, and still
+reads no medium; any mismatch raises `ValueError`.  Queries keep the original
+closed-interval semantics, ordering and scope limits, never route to the
+retired medium, and re-verify every recovered block against the original
+catalog hashes — `get()` bytes are never trusted directly.  Any one of the
+three valid media being fully offline, or any one old/new object returning bad
+bytes, still delivers every catalog row; beyond that envelope a non-empty
+match returns `('unavailable', ())`, never partial rows, and the same reader
+retries after the media recover.  The per-query read budget stays at
+`3 * K * 8192` returned bytes over the `K` touched logical blocks, including
+bad bytes and retries; empty matches and zero-byte-only matches read nothing.
+
+`incident_repair_example.py` is a complete runnable script
+(`python3 -B incident_repair_example.py`); the compact core is:
+
+```python
+from incident_archive import DirectoryMedia, IncidentArchive, repair_incident
+
+# catalog/catalog_receipt come from the original seal_incident and are trusted
+# independently; medium C and the source SQLite have both been removed.
+repair_media = {
+    'A': DirectoryMedia(root / 'orig-A'),
+    'B': DirectoryMedia(root / 'orig-B'),
+    'D': DirectoryMedia(root / 'spare-D'),   # empty spare
+}
+status, layout, layout_receipt = repair_incident(
+    catalog, catalog_receipt, repair_media,
+    retired='C', spare='D', slots={'A': 2, 'B': 2, 'D': 4})
+if status == 'unrecoverable':
+    ...   # a block has no verifiable survivor copy; nothing was written
+if status == 'no_capacity':
+    ...   # quotas too small; raise them and retry, nothing was written
+assert status == 'ok'
+
+# The query process trusts two receipts: the catalog receipt and the layout
+# receipt.  Construction rejects any mismatch before a single medium is read.
+archive = IncidentArchive(
+    catalog, catalog_receipt, query_media,
+    repair=(layout, layout_receipt))
+status, rows = archive.query('P', 10, 10)
+```
+
+The repair acceptance suite is `test_incident_repair.py` (run
+`python3 -B -m unittest test_incident_repair`): the six one-block-row scenario
+with two specifically corrupted survivor copies and exact quotas, every
+per-medium down/bad-block fault matrix afterwards with per-query read budgets,
+the old layout's failure versus the repaired delivery, `unrecoverable` and
+`no_capacity` with zero writes, a mid-write `OSError` with the legacy archive
+still intact, cross-archive/tampered layout rejection with zero media reads,
+all-media-down `unavailable` with same-reader recovery, argument validation,
+and the 512-row/4096-block disk-backed repair measured under `tracemalloc`
+with a one-row narrow query while one survivor is offline.
+
 The caller acceptance suite is `test_incident_archive.py`: the WAL snapshot
 race with a mid-write commit, source-DB removal and independent rebuild,
 exact identities/endpoints/bytes (cross-boundary payload, `latest == 100`
